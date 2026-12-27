@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { KnotClient, KnotDevelopmentClient, KnotError, compileGitHubPullRequest, compileSeedMarkdown, generatePkcePair, registerDynamicClient } from "./index";
+import {
+  KnotClient, KnotDevelopmentClient, KnotError,
+  compileGitHubPullRequest, compileSeedMarkdown, generatePkcePair,
+  parseKnotDropUrl, uploadToKnotDrop, ingestUrlToKnotDrop,
+} from "./index";
 
 const secret = `knot_sandbox_${"x".repeat(43)}`;
 test("development SDK has a distinct audience, rejects other environment keys and verifies state before exchange", async () => {
@@ -192,29 +196,173 @@ test("compileGitHubPullRequest and ingestGitHubPullRequest compile merged PRs in
   assert.equal(payloads.length, 3);
 });
 
-test("registerDynamicClient executes RFC 7591 dynamic OAuth client registration", async () => {
-  let capturedBody: any;
-  const result = await registerDynamicClient({
-    name: "Prototype App",
-    redirectUris: ["http://localhost:3000/api/auth/callback/knot"],
-    baseUrl: "https://example.com/api",
+test("multimodal ingestion SDK methods support drops, file uploads, URL ingest, fail-safe errors, receipts, and purge", async () => {
+  const parsedDrop = parseKnotDropUrl("https://staging.connectknot.com/drop/d_abc123/kds_secret999");
+  assert.deepEqual(parsedDrop, {
+    baseUrl: "https://staging.connectknot.com/api",
+    dropId: "d_abc123",
+    secret: "kds_secret999",
+  });
+
+  const seenCalls: Array<{ url: string; method: string; headers: Record<string, string>; bodyType: string }> = [];
+  const sampleReceipt = {
+    receiptId: "rcp-1",
+    sourceId: "src-1",
+    dropId: "d_abc123",
+    modality: "pdf",
+    label: "spec.pdf",
+    sha256Hash: "a".repeat(64),
+    deduplicated: false,
+    shreddedAt: "2026-11-22T00:00:00.000Z",
+    shredAuditEventId: "aud-1",
+    uploadsRemaining: 4,
+    dropStatus: "active",
+    coverageSummary: {
+      committedCount: 2,
+      supersededCount: 0,
+      heldBackCount: 0,
+      redactedSecretsCount: 0,
+      warnings: [],
+      unreadableSegments: [],
+      shredVerified: true,
+    },
+    atoms: [],
+  };
+
+  const client = new KnotClient({
+    apiKey: "oauth-user-token-123",
+    baseUrl: "https://staging.connectknot.com/api",
     fetch: async (url, init) => {
-      assert.equal(String(url), "https://example.com/api/oauth/register");
-      capturedBody = JSON.parse(String(init?.body));
-      return new Response(JSON.stringify({
-        client_id: "dyn-client-1234",
-        client_name: "Prototype App",
-        redirect_uris: ["http://localhost:3000/api/auth/callback/knot"],
-        grant_types: ["authorization_code", "refresh_token"],
-        response_types: ["code"],
-        token_endpoint_auth_method: "none",
-      }), { status: 201 });
+      const hdrs = Object.fromEntries(
+        Object.entries((init?.headers ?? {}) as Record<string, string>).map(([k, v]) => [k.toLowerCase(), v]),
+      );
+      seenCalls.push({
+        url: String(url),
+        method: init?.method ?? "GET",
+        headers: hdrs,
+        bodyType: init?.body instanceof FormData ? "formdata" : typeof init?.body,
+      });
+
+      if (String(url).endsWith("/ingest/drops") && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            request_id: "r1",
+            data: {
+              dropId: "d_abc123",
+              dropUrl: "https://staging.connectknot.com/drop/d_abc123/kds_secret999",
+              apiUploadUrl: "https://staging.connectknot.com/api/ingest/drops/d_abc123/upload",
+              apiUrlIngestUrl: "https://staging.connectknot.com/api/ingest/drops/d_abc123/url",
+              expiresAt: "2026-11-22T01:00:00.000Z",
+              maxUploads: 5,
+              uploadsRemaining: 5,
+              projectLabel: "Knot",
+              entityId: "ent-1",
+              sharedKnotId: null,
+              curlExample: "curl ...",
+              instructions: "Upload here",
+            },
+          }),
+          { status: 201 },
+        );
+      }
+
+      if (String(url).endsWith("/ingest/url")) {
+        return new Response(
+          JSON.stringify({
+            request_id: "r2",
+            slotPreserved: true,
+            error: {
+              code: "url_auth_required",
+              message: "Login wall detected (no upload slot used).",
+              nextStep: "Export PDF instead.",
+              slotPreserved: true,
+            },
+          }),
+          { status: 422 },
+        );
+      }
+
+      if (String(url).includes("/ingest/receipts") && init?.method === "GET") {
+        return new Response(JSON.stringify({ request_id: "r3", data: { receipts: [] } }), { status: 200 });
+      }
+
+      if (String(url).includes("/ingest/receipts/rcp-1") && init?.method === "DELETE") {
+        return new Response(
+          JSON.stringify({
+            request_id: "r4",
+            data: {
+              receiptId: "rcp-1",
+              purged: true,
+              alreadyPurged: false,
+              retractedItemsCount: 2,
+              rejectedProposalsCount: 0,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+
+      return new Response(JSON.stringify({ request_id: "r5", data: sampleReceipt }), { status: 200 });
     },
   });
 
-  assert.equal(result.client_id, "dyn-client-1234");
-  assert.equal(capturedBody.client_name, "Prototype App");
-  assert.deepEqual(capturedBody.redirect_uris, ["http://localhost:3000/api/auth/callback/knot"]);
+  const created = await client.createIngestDrop({
+    entityHint: "Knot",
+    maxUploads: 5,
+    replacesReceiptId: "11111111-1111-1111-1111-111111111111",
+  });
+  assert.equal(created.dropId, "d_abc123");
+
+  const uploaded = await client.ingestFile({
+    file: Buffer.from("# Spec"),
+    filename: "spec.md",
+    entityHint: "Knot",
+    replacesReceiptId: "11111111-1111-1111-1111-111111111111",
+  });
+  assert.equal(uploaded.receiptId, "rcp-1");
+  assert.equal(seenCalls[1]!.bodyType, "formdata");
+
+  await assert.rejects(
+    () => client.ingestUrl({ url: "https://private.example.com/doc" }),
+    (err: unknown) =>
+      err instanceof KnotError &&
+      err.code === "url_auth_required" &&
+      err.slotPreserved === true &&
+      err.nextStep === "Export PDF instead.",
+  );
+
+  const receipts = await client.listIngestReceipts({ limit: 10 });
+  assert.deepEqual(receipts, []);
+
+  const purged = await client.purgeIngestReceipt("rcp-1");
+  assert.equal(purged.purged, true);
+
+  const dropRes = await uploadToKnotDrop({
+    dropUrl: "https://staging.connectknot.com/drop/d_abc123/kds_secret999",
+    file: Buffer.from("hello"),
+    filename: "notes.txt",
+    fetcher: async (url, init) => {
+      assert.equal(String(url), "https://staging.connectknot.com/api/ingest/drops/d_abc123/upload");
+      const h = init?.headers as Record<string, string>;
+      assert.equal(h["X-Knot-Drop-Secret"], "kds_secret999");
+      return new Response(JSON.stringify({ request_id: "r6", data: sampleReceipt }), { status: 200 });
+    },
+  });
+  assert.equal(dropRes.receiptId, "rcp-1");
+
+  const dropUrlRes = await ingestUrlToKnotDrop({
+    dropUrl: "https://staging.connectknot.com/drop/d_abc123/kds_secret999",
+    url: "https://docs.example.com/guide",
+    fetcher: async (url, init) => {
+      assert.equal(String(url), "https://staging.connectknot.com/api/ingest/drops/d_abc123/url");
+      const h = init?.headers as Record<string, string>;
+      assert.equal(h["X-Knot-Drop-Secret"], "kds_secret999");
+      return new Response(JSON.stringify({ request_id: "r7", data: sampleReceipt }), { status: 200 });
+    },
+  });
+  assert.equal(dropUrlRes.receiptId, "rcp-1");
 });
+
+
 
 

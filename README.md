@@ -19,9 +19,6 @@ Or install directly from GitHub (releases / repository):
 ```bash
 # Direct from GitHub repository
 npm install github:ConnectKnot/knot-sdk
-
-# Direct from GitHub Release tarball
-npm install https://github.com/ConnectKnot/knot-sdk/releases/download/v0.1.1/knot-ai-sdk-0.1.1.tgz
 ```
 
 ---
@@ -248,7 +245,7 @@ Now, the next time the user asks Claude Desktop, Cursor, or ChatGPT about their 
 All API errors throw instances of `KnotError`:
 
 ```typescript
-import { KnotError } from '@knot/sdk';
+import { KnotError } from '@knot-ai/sdk';
 
 try {
   await knot.query(connectionId, { query: 'stack' });

@@ -2,12 +2,21 @@ import { createHash, randomBytes } from "node:crypto";
 import type {
   DevelopmentConnectionResult, DevelopmentContextResult, DevelopmentContributionInput,
   DevelopmentContributionResult, DevelopmentQueryInput,
+  EnterpriseCommitInput, EnterpriseQueryInput, EnterpriseQueryResult,
   SandboxSessionInput, SandboxExchangeInput, SandboxSessionResult, SandboxConnectionResult,
   SandboxContextResult, SandboxQueryInput, SandboxContributionInput, SandboxContributionResult,
-  SandboxStatusResult, KnotEnvironment, PkcePair,
+  SandboxStatusResult, SubjectErasureReceipt, SubjectLineageResult,
+  TemporalCommitReceipt, WebhookIngestInput, KnotEnvironment, PkcePair,
+  CreateIngestDropInput, IngestDropCreated, IngestDropStatus,
+  IngestFileInput, IngestUrlInput, IngestUploadReceipt, IngestReceiptSummary,
+  PurgeIngestReceiptResult,
 } from "./types.js";
 
 export * from "./types.js";
+export * from "./compat.js";
+export * from "./hooks.js";
+export * from "./room-watch.js";
+export * from "./rooms.js";
 
 export class KnotError extends Error {
   constructor(
@@ -16,6 +25,8 @@ export class KnotError extends Error {
     message: string,
     public readonly requestId?: string,
     public readonly retryAfter?: number,
+    public readonly slotPreserved?: boolean,
+    public readonly nextStep?: string,
   ) {
     super(message);
     this.name = "KnotError";
@@ -39,10 +50,18 @@ export function generatePkcePair(length = 64): PkcePair {
   };
 }
 
+export type CredentialProvider = string | (() => string | Promise<string>);
+
 export interface KnotClientOptions {
-  /** Server-only environment credential (knot_prod_*, knot_live_*, knot_sandbox_*, or knot_development_*). */
-  secret: string;
-  /** Explicit trusted origin + /api. Defaults to https://production.connectknot.com/api if omitted. */
+  /** Server-only OAuth partner credential (knot_prod_*, knot_live_*, knot_sandbox_*, or knot_development_*). */
+  secret?: string;
+  /** EnterpriseBrain VPC credential string or async token callback (OAuth2 JWT / service key). */
+  credential?: CredentialProvider;
+  /** Alternative EnterpriseBrain / Track B API key field. */
+  apiKey?: string;
+  /** Default domain slug sent via X-Knot-Domain for EnterpriseBrain operations. */
+  domain?: string;
+  /** Explicit HTTPS base URL (e.g. https://production.connectknot.com/api or https://knot.internal.corp/v1). */
   baseUrl?: string;
   /** Explicit target environment. Inferred automatically from secret prefix if omitted. */
   environment?: KnotEnvironment;
@@ -84,41 +103,151 @@ function validateSecret(secret: string, environment: KnotEnvironment): void {
   }
 }
 
+function validateBaseProtocol(base: URL): void {
+  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(base.hostname);
+  if (
+    base.username ||
+    base.password ||
+    base.search ||
+    base.hash ||
+    (base.protocol !== "https:" && !(loopback && base.protocol === "http:"))
+  ) {
+    throw new Error("Use an HTTPS base URL, or a loopback HTTP development URL.");
+  }
+}
+
+function normalizeEnterpriseBaseUrl(rawBase?: string): string {
+  const base = new URL(rawBase ?? "https://production.connectknot.com/v1");
+  validateBaseProtocol(base);
+  const clean = base.toString().replace(/\/$/, "");
+  if (base.pathname === "" || base.pathname === "/") {
+    return `${clean}/v1`;
+  }
+  if (base.pathname.replace(/\/$/, "").endsWith("/api")) {
+    return `${clean}/v1/eb`;
+  }
+  return clean;
+}
+
 /** Server SDK for Knot. No transcript storage, implicit cache or automatic writes. */
 class KnotTransport {
   protected readonly baseUrl: string;
+  protected readonly v1BaseUrl: string;
   protected readonly secret: string;
+  protected readonly credentialProvider?: CredentialProvider;
+  protected readonly domain?: string;
   protected readonly fetcher: typeof fetch;
   protected readonly timeoutMs: number;
   protected readonly environment: KnotEnvironment;
+  protected readonly hasPartnerSecret: boolean;
 
   constructor(options: KnotClientOptions, explicitEnvironment?: KnotEnvironment) {
     if ("window" in globalThis) throw new Error("KnotClient is server-only. Open hosted consent from browser code instead.");
-    const env = explicitEnvironment ?? options.environment ?? inferEnvironment(options.secret ?? "");
-    if (explicitEnvironment === "sandbox" && env !== "sandbox" && env !== "production") {
-      throw new Error("A valid sandbox or production credential is required.");
-    }
-    validateSecret(options.secret ?? "", env);
-    this.environment = env;
-
-    const rawBase = options.baseUrl ?? "https://production.connectknot.com/api";
-    const base = new URL(rawBase);
-    const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(base.hostname);
-    if (
-      base.username ||
-      base.password ||
-      base.search ||
-      base.hash ||
-      (base.protocol !== "https:" && !(loopback && base.protocol === "http:")) ||
-      !base.pathname.replace(/\/$/, "").endsWith("/api")
-    ) {
-      throw new Error("Use an HTTPS API base URL, or a loopback HTTP development URL, ending in /api.");
-    }
-    this.baseUrl = base.toString().replace(/\/$/, "");
-    this.secret = options.secret;
     this.fetcher = options.fetch ?? fetch;
     this.timeoutMs = options.timeoutMs ?? 10_000;
     if (!Number.isFinite(this.timeoutMs) || this.timeoutMs <= 0) throw new Error("timeoutMs must be positive.");
+    this.domain = options.domain;
+    this.credentialProvider = options.credential ?? options.apiKey;
+
+    if (options.secret !== undefined) {
+      const env = explicitEnvironment ?? options.environment ?? inferEnvironment(options.secret ?? "");
+      if (explicitEnvironment === "sandbox" && env !== "sandbox" && env !== "production") {
+        throw new Error("A valid sandbox or production credential is required.");
+      }
+      validateSecret(options.secret ?? "", env);
+      this.environment = env;
+
+      const rawBase = options.baseUrl ?? "https://production.connectknot.com/api";
+      const base = new URL(rawBase);
+      validateBaseProtocol(base);
+      if (!base.pathname.replace(/\/$/, "").endsWith("/api")) {
+        throw new Error("Use an HTTPS API base URL, or a loopback HTTP development URL, ending in /api.");
+      }
+      this.baseUrl = base.toString().replace(/\/$/, "");
+      this.v1BaseUrl = normalizeEnterpriseBaseUrl(this.baseUrl);
+      this.secret = options.secret;
+      this.hasPartnerSecret = true;
+      return;
+    }
+
+    if (explicitEnvironment === "development") {
+      throw new Error("KnotDevelopmentClient requires a development secret (knot_development_*).");
+    }
+    if (!this.credentialProvider) {
+      throw new Error("Pass secret (Track A partner key), credential, or apiKey to construct KnotClient.");
+    }
+
+    this.environment = options.environment ?? "production";
+    this.v1BaseUrl = normalizeEnterpriseBaseUrl(options.baseUrl);
+    this.baseUrl = `${new URL(this.v1BaseUrl).origin}/api`;
+    this.secret = typeof this.credentialProvider === "string" ? this.credentialProvider : "";
+    this.hasPartnerSecret = false;
+  }
+
+  protected async resolveEnterpriseAuthHeader(): Promise<string> {
+    if (typeof this.credentialProvider === "function") {
+      const tok = await this.credentialProvider();
+      return `Bearer ${tok}`;
+    }
+    if (typeof this.credentialProvider === "string" && this.credentialProvider) {
+      return `Bearer ${this.credentialProvider}`;
+    }
+    return `Bearer ${this.secret}`;
+  }
+
+  protected async requestEnterprise<T>(path: string, method: string, body?: unknown, retry = false): Promise<T> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const authHeader = await this.resolveEnterpriseAuthHeader();
+        const response = await this.fetcher(`${this.v1BaseUrl}${path}`, {
+          method,
+          redirect: "error",
+          cache: "no-store",
+          headers: {
+            Authorization: authHeader,
+            Accept: "application/json",
+            ...(this.domain ? { "X-Knot-Domain": this.domain } : {}),
+            ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+          },
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+          signal: AbortSignal.timeout(this.timeoutMs),
+        });
+        let result: unknown;
+        try {
+          result = await response.json();
+        } catch {
+          throw new KnotError(response.status, "invalid_response", "Knot returned an invalid response.");
+        }
+        if (!result || typeof result !== "object" || Array.isArray(result)) {
+          throw new KnotError(response.status, "invalid_response", "Knot returned an invalid response.");
+        }
+        const envelope = result as Envelope<T> & { error?: { code?: string; message?: string } };
+        if (!response.ok) {
+          const rawRetry = response.headers.get("Retry-After");
+          const retryAfter = rawRetry && /^\d+$/.test(rawRetry) ? Number(rawRetry) : undefined;
+          throw new KnotError(
+            response.status,
+            envelope.error?.code ?? "request_failed",
+            envelope.error?.message ?? "Knot request failed.",
+            envelope.request_id,
+            retryAfter,
+          );
+        }
+        if (!("data" in envelope)) throw new KnotError(response.status, "invalid_response", "Knot returned an invalid response.");
+        return envelope.data;
+      } catch (error) {
+        const canRetry = retry && attempt < 2 && (!(error instanceof KnotError) || [429, 503].includes(error.status));
+        if (!canRetry) {
+          if (error instanceof KnotError) throw error;
+          throw new KnotError(0, "transport_error", "Knot could not be reached; no successful save is assumed.");
+        }
+        const delay = error instanceof KnotError && error.retryAfter
+          ? Math.min(error.retryAfter * 1000, 2000)
+          : 150 * 2 ** attempt;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    }
+    throw new KnotError(0, "transport_error", "Knot could not be reached.");
   }
 
   protected async request<T>(path: string, method: string, body?: unknown, retry = false): Promise<T> {
@@ -179,11 +308,15 @@ class KnotTransport {
 
 export class KnotClient extends KnotTransport {
   constructor(options: KnotClientOptions) {
-    const env = options.environment ?? inferEnvironment(options.secret ?? "");
-    if (env === "development") {
-      throw new Error("Use KnotDevelopmentClient for development environment credentials.");
+    if (options.secret !== undefined) {
+      const env = options.environment ?? inferEnvironment(options.secret ?? "");
+      if (env === "development") {
+        throw new Error("Use KnotDevelopmentClient for development environment credentials.");
+      }
+      super(options, env);
+      return;
     }
-    super(options, env);
+    super(options);
   }
 
   createConnectSession(input: SandboxSessionInput): Promise<Wire<SandboxSessionResult["data"]>> {
@@ -202,8 +335,49 @@ export class KnotClient extends KnotTransport {
     return this.request(`/connections/${encodeURIComponent(id)}`, "GET", undefined, true);
   }
 
-  query(id: string, input: SandboxQueryInput): Promise<Wire<SandboxContextResult["data"]>> {
-    return this.request(`/connections/${encodeURIComponent(id)}/context/query`, "POST", input, true);
+  commit(input: EnterpriseCommitInput): Promise<TemporalCommitReceipt> {
+    return this.requestEnterprise("/context/upsert", "POST", input, true);
+  }
+
+  query(id: string, input: SandboxQueryInput): Promise<Wire<SandboxContextResult["data"]>>;
+  query(input: EnterpriseQueryInput): Promise<EnterpriseQueryResult>;
+  query(
+    idOrInput: string | EnterpriseQueryInput,
+    maybeInput?: SandboxQueryInput,
+  ): Promise<Wire<SandboxContextResult["data"]> | EnterpriseQueryResult> {
+    if (typeof idOrInput === "string") {
+      return this.request(`/connections/${encodeURIComponent(idOrInput)}/context/query`, "POST", maybeInput!, true);
+    }
+    return this.requestEnterprise("/context/retrieve", "POST", idOrInput, true);
+  }
+
+  getLineage(
+    subjectId: string,
+    options?: { entityKey?: string; scopes?: string[] },
+  ): Promise<SubjectLineageResult> {
+    const qs = new URLSearchParams();
+    if (options?.entityKey) qs.set("entityKey", options.entityKey);
+    if (options?.scopes && options.scopes.length > 0) qs.set("scopes", options.scopes.join(","));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return this.requestEnterprise(
+      `/subjects/${encodeURIComponent(subjectId)}/lineage${suffix}`,
+      "GET",
+      undefined,
+      true,
+    );
+  }
+
+  eraseSubjectKey(subjectId: string): Promise<SubjectErasureReceipt> {
+    return this.requestEnterprise(
+      `/subjects/${encodeURIComponent(subjectId)}/key`,
+      "DELETE",
+      undefined,
+      false,
+    );
+  }
+
+  ingestWebhook(input: WebhookIngestInput): Promise<TemporalCommitReceipt> {
+    return this.requestEnterprise("/events/ingest", "POST", input, true);
   }
 
   contribute(id: string, input: SandboxContributionInput): Promise<Wire<SandboxContributionResult["data"]>> {
@@ -251,9 +425,292 @@ export class KnotClient extends KnotTransport {
     return res.history;
   }
 
+  protected async requestIngest<T>(
+    path: string,
+    init: {
+      method: string;
+      jsonBody?: unknown;
+      formData?: FormData;
+      connectionId?: string;
+    },
+  ): Promise<T> {
+    const authHeader = await this.resolveEnterpriseAuthHeader();
+    const headers: Record<string, string> = {
+      Authorization: authHeader,
+      Accept: "application/json",
+      ...(init.connectionId ? { "X-Knot-Connection-Id": init.connectionId } : {}),
+      ...(init.jsonBody !== undefined ? { "Content-Type": "application/json" } : {}),
+    };
+    const response = await this.fetcher(`${this.baseUrl}${path}`, {
+      method: init.method,
+      redirect: "error",
+      cache: "no-store",
+      headers,
+      ...(init.jsonBody !== undefined ? { body: JSON.stringify(init.jsonBody) } : {}),
+      ...(init.formData ? { body: init.formData } : {}),
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+    let result: unknown;
+    try {
+      result = await response.json();
+    } catch {
+      throw new KnotError(response.status, "invalid_response", "Knot returned an invalid response.");
+    }
+    if (!result || typeof result !== "object" || Array.isArray(result)) {
+      throw new KnotError(response.status, "invalid_response", "Knot returned an invalid response.");
+    }
+    const envelope = result as {
+      data?: T;
+      request_id?: string;
+      slotPreserved?: boolean;
+      error?: { code?: string; message?: string; nextStep?: string; slotPreserved?: boolean };
+    };
+    if (!response.ok) {
+      throw new KnotError(
+        response.status,
+        envelope.error?.code ?? "request_failed",
+        envelope.error?.message ?? "Knot ingest request failed.",
+        envelope.request_id,
+        undefined,
+        Boolean(envelope.slotPreserved || envelope.error?.slotPreserved),
+        envelope.error?.nextStep,
+      );
+    }
+    if (!("data" in envelope) || envelope.data === undefined) {
+      throw new KnotError(response.status, "invalid_response", "Knot returned an invalid response.");
+    }
+    return envelope.data;
+  }
+
+  /** Mint a short-lived N-time drop link for multimodal file or URL ingestion. */
+  createIngestDrop(input: CreateIngestDropInput = {}): Promise<IngestDropCreated> {
+    const { connectionId, ...body } = input;
+    return this.requestIngest<IngestDropCreated>("/ingest/drops", {
+      method: "POST",
+      jsonBody: body,
+      connectionId,
+    });
+  }
+
+  /** Inspect drop status and shred receipts without consuming an upload slot. */
+  getIngestDropStatus(dropId: string, options?: { connectionId?: string }): Promise<IngestDropStatus> {
+    return this.requestIngest<IngestDropStatus>(`/ingest/drops/${encodeURIComponent(dropId)}`, {
+      method: "GET",
+      connectionId: options?.connectionId,
+    });
+  }
+
+  /** Upload a binary or text file directly into Knot context and immediately shred the payload. */
+  ingestFile(input: IngestFileInput): Promise<IngestUploadReceipt> {
+    const form = new FormData();
+    const blob = toUploadBlob(input.file, input.mimeType ?? "application/octet-stream");
+    form.append("file", blob, input.filename);
+    if (input.entityHint) form.append("entityHint", input.entityHint);
+    if (input.entityId) form.append("entityId", input.entityId);
+    if (input.sharedKnotId) form.append("sharedKnotId", input.sharedKnotId);
+    if (input.focusHint) form.append("focusHint", input.focusHint);
+    if (input.replacesReceiptId) form.append("replacesReceiptId", input.replacesReceiptId);
+    if (input.confirmShared) form.append("confirmShared", "true");
+    return this.requestIngest<IngestUploadReceipt>("/ingest/files", {
+      method: "POST",
+      formData: form,
+      connectionId: input.connectionId,
+    });
+  }
+
+  /** Compile a web URL (or Figma URL with ephemeral token) into context atoms and shred fetched bytes. */
+  ingestUrl(input: IngestUrlInput): Promise<IngestUploadReceipt> {
+    const { connectionId, ...body } = input;
+    return this.requestIngest<IngestUploadReceipt>("/ingest/url", {
+      method: "POST",
+      jsonBody: body,
+      connectionId,
+    });
+  }
+
+  /** List recent shredded ingest receipts for the authenticated tenant. */
+  async listIngestReceipts(options?: {
+    sharedKnotId?: string;
+    limit?: number;
+    connectionId?: string;
+  }): Promise<IngestReceiptSummary[]> {
+    const qs = new URLSearchParams();
+    if (options?.sharedKnotId) qs.set("sharedKnotId", options.sharedKnotId);
+    if (options?.limit) qs.set("limit", String(options.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const res = await this.requestIngest<{ receipts: IngestReceiptSummary[] }>(`/ingest/receipts${suffix}`, {
+      method: "GET",
+      connectionId: options?.connectionId,
+    });
+    return res.receipts;
+  }
+
+  /** 1-click cascade purge of all extracted items and proposals produced by an ingest receipt. */
+  purgeIngestReceipt(receiptId: string, options?: { connectionId?: string }): Promise<PurgeIngestReceiptResult> {
+    return this.requestIngest<PurgeIngestReceiptResult>(`/ingest/receipts/${encodeURIComponent(receiptId)}`, {
+      method: "DELETE",
+      connectionId: options?.connectionId,
+    });
+  }
+
   disconnect(id: string): Promise<Wire<SandboxStatusResult["data"]>> {
     return this.request(`/connections/${encodeURIComponent(id)}`, "DELETE", undefined, true);
   }
+}
+
+function toUploadBlob(file: Blob | Uint8Array | Buffer | string, mimeType: string): Blob {
+  if (typeof file === "string") {
+    return new Blob([file], { type: mimeType });
+  }
+  if (!(file instanceof Uint8Array)) {
+    return file;
+  }
+  const bytes = new Uint8Array(file.byteLength);
+  bytes.set(file);
+  return new Blob([bytes], { type: mimeType });
+}
+
+export function parseKnotDropUrl(dropUrl: string): { baseUrl: string; dropId: string; secret: string } {
+  const parsed = new URL(dropUrl);
+  validateBaseProtocol(parsed);
+  const parts = parsed.pathname.split("/").filter(Boolean);
+  const idx = parts.indexOf("drop");
+  if (idx === -1 || !parts[idx + 1] || !parts[idx + 2]) {
+    throw new Error("Invalid Knot drop URL. Expected format: https://host/drop/<dropId>/<secret>");
+  }
+  return {
+    baseUrl: `${parsed.origin}/api`,
+    dropId: decodeURIComponent(parts[idx + 1]!),
+    secret: decodeURIComponent(parts[idx + 2]!),
+  };
+}
+
+/** Upload a file directly to an N-time drop link without needing an authenticated KnotClient. */
+export async function uploadToKnotDrop(params: {
+  dropUrl?: string;
+  baseUrl?: string;
+  dropId?: string;
+  secret?: string;
+  file: Blob | Uint8Array | Buffer | string;
+  filename: string;
+  mimeType?: string;
+  focusHint?: string;
+  replacesReceiptId?: string;
+  confirmShared?: boolean;
+  fetcher?: typeof fetch;
+  timeoutMs?: number;
+}): Promise<IngestUploadReceipt> {
+  const resolved = params.dropUrl
+    ? parseKnotDropUrl(params.dropUrl)
+    : (() => {
+        if (!params.dropId || !params.secret) {
+          throw new Error("Pass either dropUrl or both dropId and secret.");
+        }
+        const rawBase = (params.baseUrl ?? "https://production.connectknot.com/api").replace(/\/$/, "");
+        validateBaseProtocol(new URL(rawBase));
+        return { baseUrl: rawBase.endsWith("/api") ? rawBase : `${rawBase}/api`, dropId: params.dropId, secret: params.secret };
+      })();
+
+  const form = new FormData();
+  form.append("file", toUploadBlob(params.file, params.mimeType ?? "application/octet-stream"), params.filename);
+  if (params.focusHint) form.append("focusHint", params.focusHint);
+  if (params.replacesReceiptId) form.append("replacesReceiptId", params.replacesReceiptId);
+  if (params.confirmShared) form.append("confirmShared", "true");
+
+  const fetcher = params.fetcher ?? fetch;
+  const response = await fetcher(`${resolved.baseUrl}/ingest/drops/${encodeURIComponent(resolved.dropId)}/upload`, {
+    method: "POST",
+    redirect: "error",
+    cache: "no-store",
+    headers: {
+      Accept: "application/json",
+      "X-Knot-Drop-Secret": resolved.secret,
+    },
+    body: form,
+    signal: AbortSignal.timeout(params.timeoutMs ?? 30_000),
+  });
+  const body = (await response.json()) as {
+    data?: IngestUploadReceipt;
+    request_id?: string;
+    slotPreserved?: boolean;
+    error?: { code?: string; message?: string; nextStep?: string; slotPreserved?: boolean };
+  };
+  if (!response.ok || !body?.data) {
+    throw new KnotError(
+      response.status,
+      body?.error?.code ?? "upload_failed",
+      body?.error?.message ?? "Drop file upload failed.",
+      body?.request_id,
+      undefined,
+      Boolean(body?.slotPreserved || body?.error?.slotPreserved),
+      body?.error?.nextStep,
+    );
+  }
+  return body.data;
+}
+
+/** Ingest an external URL directly into an N-time drop link without needing an authenticated KnotClient. */
+export async function ingestUrlToKnotDrop(params: {
+  dropUrl?: string;
+  baseUrl?: string;
+  dropId?: string;
+  secret?: string;
+  url: string;
+  providerToken?: string;
+  focusHint?: string;
+  replacesReceiptId?: string;
+  confirmShared?: boolean;
+  fetcher?: typeof fetch;
+  timeoutMs?: number;
+}): Promise<IngestUploadReceipt> {
+  const resolved = params.dropUrl
+    ? parseKnotDropUrl(params.dropUrl)
+    : (() => {
+        if (!params.dropId || !params.secret) {
+          throw new Error("Pass either dropUrl or both dropId and secret.");
+        }
+        const rawBase = (params.baseUrl ?? "https://production.connectknot.com/api").replace(/\/$/, "");
+        validateBaseProtocol(new URL(rawBase));
+        return { baseUrl: rawBase.endsWith("/api") ? rawBase : `${rawBase}/api`, dropId: params.dropId, secret: params.secret };
+      })();
+
+  const fetcher = params.fetcher ?? fetch;
+  const response = await fetcher(`${resolved.baseUrl}/ingest/drops/${encodeURIComponent(resolved.dropId)}/url`, {
+    method: "POST",
+    redirect: "error",
+    cache: "no-store",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      "X-Knot-Drop-Secret": resolved.secret,
+    },
+    body: JSON.stringify({
+      url: params.url,
+      ...(params.providerToken ? { providerToken: params.providerToken } : {}),
+      ...(params.focusHint ? { focusHint: params.focusHint } : {}),
+      ...(params.replacesReceiptId ? { replacesReceiptId: params.replacesReceiptId } : {}),
+      ...(params.confirmShared ? { confirmShared: true } : {}),
+    }),
+    signal: AbortSignal.timeout(params.timeoutMs ?? 30_000),
+  });
+  const body = (await response.json()) as {
+    data?: IngestUploadReceipt;
+    request_id?: string;
+    slotPreserved?: boolean;
+    error?: { code?: string; message?: string; nextStep?: string; slotPreserved?: boolean };
+  };
+  if (!response.ok || !body?.data) {
+    throw new KnotError(
+      response.status,
+      body?.error?.code ?? "url_ingest_failed",
+      body?.error?.message ?? "Drop URL ingest failed.",
+      body?.request_id,
+      undefined,
+      Boolean(body?.slotPreserved || body?.error?.slotPreserved),
+      body?.error?.nextStep,
+    );
+  }
+  return body.data;
 }
 
 export interface GitHubPullRequestDecisionInput {
@@ -500,4 +957,3 @@ export async function registerDynamicClient(
   }
   return (await res.json()) as RegisterDynamicClientResult;
 }
-

@@ -38,3 +38,33 @@ test("Claude hook install leaves an unreadable settings file unchanged", () => {
     assert.equal(readFileSync(file, "utf8"), broken);
   });
 });
+
+test("Copilot install keeps the user's instructions and refreshes Knot's section", () => {
+  const dir = mkdtempSync(join(tmpdir(), "knot-hooks-"));
+  try {
+    const file = join(dir, ".github", "copilot-instructions.md");
+    mkdirSync(join(dir, ".github"));
+    writeFileSync(file, "# Our rules\n\nUse tabs.\n");
+    installIdeHooks({ tool: "copilot", dir, mcpUrl: "https://one.test/mcp" });
+    const first = readFileSync(file, "utf8");
+    installIdeHooks({ tool: "copilot", dir, mcpUrl: "https://one.test/mcp" });
+    assert.ok(first.startsWith("# Our rules\n\nUse tabs.\n"));
+    assert.match(first, /Knot Continuity Instructions/);
+    assert.equal(readFileSync(file, "utf8"), first);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Copilot install leaves an unreadable MCP config unchanged", () => {
+  const dir = mkdtempSync(join(tmpdir(), "knot-hooks-"));
+  try {
+    const file = join(dir, ".vscode", "mcp.json");
+    mkdirSync(join(dir, ".vscode"));
+    writeFileSync(file, "{ // comment");
+    assert.throws(() => installIdeHooks({ tool: "copilot", dir, mcpUrl: "https://one.test/mcp" }), /not valid JSON/);
+    assert.equal(readFileSync(file, "utf8"), "{ // comment");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

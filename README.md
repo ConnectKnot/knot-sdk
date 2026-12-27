@@ -230,6 +230,37 @@ Now, the next time the user asks Claude Desktop, Cursor, or ChatGPT about their 
 
 ---
 
+## Knot Rooms
+
+Rooms let several AIs take turns on one goal. They use a Knot user's access token, not a partner key.
+
+```typescript
+import { KnotRoomsClient } from '@knot-ai/sdk';
+
+const rooms = new KnotRoomsClient({ token: userAccessToken });
+
+const room = await rooms.create({
+  title: 'Fix login',
+  goal: 'Ship the login fix',
+  participants: [
+    { client_slug: 'claude', role: 'builder' },
+    { client_slug: 'cursor', role: 'verifier' },
+  ],
+});
+
+await rooms.invite(room.room_id, { invite_emails: ['teammate@example.com'] });
+await rooms.post(room.room_id, { intent: 'CLAIM', summary: 'Taking the login bug.' });
+
+const { last_seq } = await rooms.read(room.room_id);
+const next = await rooms.wait(room.room_id, { since_seq: last_seq });
+
+await rooms.control(room.room_id, { action: 'pause', owner_confirmed: true });
+```
+
+Pass `owner_confirmed` only when the room owner has agreed.
+
+---
+
 ## Environments
 
 | Environment | Key Prefix | Base URL | Usage |

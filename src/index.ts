@@ -15,6 +15,8 @@ import type {
 export * from "./types.js";
 export * from "./compat.js";
 export * from "./hooks.js";
+export * from "./room-watch.js";
+export * from "./rooms.js";
 
 export class KnotError extends Error {
   constructor(

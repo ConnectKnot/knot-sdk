@@ -1,26 +1,35 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { collectLocalMarkdownFiles, parseFlags } from "./cli.js";
 import { Mem0CompatClient, ZepCompatClient } from "./compat.js";
-import { installIdeHooks, renderClaudeCodeHooksConfig, renderCursorRuleMdc } from "./hooks.js";
+import {
+  installIdeHooks,
+  renderClaudeCodeHooksConfig,
+  renderCopilotInstructionsMd,
+  renderCopilotMcpConfig,
+  renderCursorRuleMdc,
+} from "./hooks.js";
 import { KnotClient } from "./index.js";
 
 describe("Compat adapters & IDE Turn-0 hooks", () => {
   it("routes Mem0CompatClient add/search/deleteAll cleanly to EnterpriseBrain API", async () => {
-    const requests: Array<{ url: string; method: string; body?: any }> = [];
+    const requests: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
     const mockFetch: typeof fetch = async (input, init) => {
       const url = String(input);
       const method = init?.method ?? "GET";
-      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
       requests.push({ url, method, body });
 
       if (url.endsWith("/context/upsert")) {
         return new Response(
           JSON.stringify({
             request_id: "r1",
-            data: { id: "c1", receipt_id: "c1", subject_id: body.subjectId, status: "accepted", lineage_role: "active_governing", subject_key: "memory:default", supersedes_id: null, superseded_by_id: null, extracted_spines: [] },
+            data: { id: "c1", receipt_id: "c1", subject_id: body?.subjectId, status: "accepted", lineage_role: "active_governing", subject_key: "memory:default", supersedes_id: null, superseded_by_id: null, extracted_spines: [] },
           }),
           { status: 200 },
         );
@@ -30,7 +39,7 @@ describe("Compat adapters & IDE Turn-0 hooks", () => {
           JSON.stringify({
             request_id: "r2",
             data: {
-              subject_id: body.subjectId,
+              subject_id: body?.subjectId,
               namespace: "default",
               mode: "one-shot",
               as_of: null,
@@ -87,6 +96,74 @@ describe("Compat adapters & IDE Turn-0 hooks", () => {
       assert.equal(written.mcpServers.knot.url, "http://127.0.0.1:8080/mcp");
     } finally {
       rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("renders and installs --tool copilot (.vscode/mcp.json + .github/copilot-instructions.md) with zero em-dashes and collects it during backfill", () => {
+    const mcpCfg = renderCopilotMcpConfig({ mcpUrl: "https://api.connectknot.com/mcp", token: "knot_tok_123" });
+    const servers = mcpCfg.servers as { knot: { type: string; url: string; headers?: { Authorization: string } } };
+    assert.equal(servers.knot.type, "http");
+    assert.equal(servers.knot.url, "https://api.connectknot.com/mcp");
+    assert.equal(servers.knot.headers?.Authorization, "Bearer knot_tok_123");
+
+    const instructions = renderCopilotInstructionsMd();
+    assert.ok(instructions.includes("get_shared_understanding"));
+    assert.ok(instructions.includes("propose_context"));
+    assert.equal(instructions.includes("\u2014"), false, "Copilot instructions must contain zero em-dashes");
+
+    const tmp = mkdtempSync(join(tmpdir(), "knot-copilot-test-"));
+    try {
+      mkdirSync(join(tmp, ".vscode"), { recursive: true });
+      writeFileSync(
+        join(tmp, ".vscode", "mcp.json"),
+        JSON.stringify({ servers: { existing: { type: "stdio", command: "node" } } }),
+        "utf8",
+      );
+      writeFileSync(join(tmp, "README.md"), "# Demo Repo\n", "utf8");
+
+      const installed = installIdeHooks({
+        tool: "copilot",
+        dir: tmp,
+        mcpUrl: "https://api.connectknot.com/mcp",
+        token: "knot_tok_123",
+      });
+      assert.ok(installed.filePath.endsWith(join(".github", "copilot-instructions.md")));
+      assert.ok(installed.mcpConfigPath?.endsWith(join(".vscode", "mcp.json")));
+      assert.equal(existsSync(installed.filePath), true);
+      assert.equal(existsSync(installed.mcpConfigPath!), true);
+
+      const mergedMcp = JSON.parse(readFileSync(installed.mcpConfigPath!, "utf8")) as {
+        servers: Record<string, { url?: string; command?: string }>;
+      };
+      assert.equal(mergedMcp.servers.existing?.command, "node");
+      assert.equal(mergedMcp.servers.knot?.url, "https://api.connectknot.com/mcp");
+
+      const collected = collectLocalMarkdownFiles(tmp);
+      assert.deepEqual(
+        collected.map((f) => f.path),
+        ["README.md", ".github/copilot-instructions.md"],
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves empty string flag arguments in parseFlags and rejects --ws-url \"\" with INVALID_WS_URL", () => {
+    const parsed = parseFlags(["room-watch", "--ws-url", "", "--client", "antigravity", "--dry-run"]);
+    assert.deepEqual(parsed.positional, ["room-watch"]);
+    assert.equal(parsed.flags["ws-url"], "");
+    assert.equal(parsed.flags.client, "antigravity");
+    assert.equal(parsed.flags["dry-run"], "true");
+
+    const cliDistPath = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "cli.js");
+    if (existsSync(cliDistPath)) {
+      const proc = spawnSync(process.execPath, [cliDistPath, "room-watch", "--ws-url", ""], {
+        encoding: "utf8",
+      });
+      assert.notEqual(proc.status, 0);
+      const errJson = JSON.parse(proc.stderr.trim()) as { reason: string; message: string };
+      assert.equal(errJson.reason, "INVALID_WS_URL");
+      assert.equal(errJson.message, "Missing --ws-url argument.");
     }
   });
 });

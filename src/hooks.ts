@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-export type SupportedIdeTool = "claude" | "cursor" | "windsurf";
+export type SupportedIdeTool = "claude" | "cursor" | "windsurf" | "copilot";
 
 export interface HookRenderOptions {
   mcpUrl: string;
@@ -74,6 +74,29 @@ export function renderWindsurfRuleMd(): string {
 `;
 }
 
+export function renderCopilotMcpConfig(options: HookRenderOptions): Record<string, unknown> {
+  const mcpUrl = options.mcpUrl.trim();
+  const headers = options.token ? { Authorization: `Bearer ${options.token}` } : undefined;
+  return {
+    servers: {
+      knot: {
+        type: "http",
+        url: mcpUrl,
+        ...(headers ? { headers } : {}),
+      },
+    },
+  };
+}
+
+export function renderCopilotInstructionsMd(): string {
+  return `# Knot Continuity Instructions
+
+1. At Turn 0 of a new task or chat, call the Knot MCP tool \`get_shared_understanding\` or \`get_relevant_context\` to load active architectural decisions and constraints.
+2. When a durable decision, constraint, or API contract changes, save it via \`propose_context\` with a stable \`subject_key\`. Pass \`supersedes_context_id\` when replacing an earlier item, \`coexists: true\` when standing beside one, or \`new_subject: true\` for a new topic.
+3. Never write secrets, credentials, API keys, or raw PII into Knot context.
+`;
+}
+
 /** Keeps the user's own hooks and replaces only entries from an earlier Knot install. */
 function mergeClaudeHooks(existing: unknown, generated: unknown): Record<string, unknown> {
   const merged: Record<string, unknown> = { ...((existing as Record<string, unknown> | undefined) ?? {}) };
@@ -96,25 +119,44 @@ function isKnotHook(hook: unknown): boolean {
   return typeof command === "string" && (command.startsWith("KNOT_MCP_URL=") || command.startsWith("printf '[Knot] "));
 }
 
+function readJsonConfig(filePath: string): Record<string, unknown> {
+  if (!existsSync(filePath)) return {};
+  try {
+    return JSON.parse(readFileSync(filePath, "utf8")) as Record<string, unknown>;
+  } catch {
+    throw new Error(`${filePath} is not valid JSON, so it was left unchanged. Fix the file and run the install again.`);
+  }
+}
+
+const KNOT_BLOCK_START = "<!-- knot:start -->";
+const KNOT_BLOCK_END = "<!-- knot:end -->";
+
+/** Adds Knot's section to a Markdown file, or refreshes it, without touching the user's own text. */
+function upsertKnotBlock(existing: string, body: string): string {
+  const block = `${KNOT_BLOCK_START}\n${body.trim()}\n${KNOT_BLOCK_END}`;
+  const start = existing.indexOf(KNOT_BLOCK_START);
+  const end = existing.indexOf(KNOT_BLOCK_END, start);
+  if (start !== -1 && end !== -1) {
+    return existing.slice(0, start) + block + existing.slice(end + KNOT_BLOCK_END.length);
+  }
+  const own = existing.trim();
+  // An earlier Knot version wrote the whole file without markers.
+  if (!own || own === body.trim()) return `${block}\n`;
+  return `${own}\n\n${block}\n`;
+}
+
 export function installIdeHooks(params: {
   tool: SupportedIdeTool;
   dir: string;
   mcpUrl: string;
   token?: string;
-}): { filePath: string; content: string } {
+}): { filePath: string; content: string; mcpConfigPath?: string } {
   const targetDir = params.dir;
 
   if (params.tool === "claude") {
     const filePath = join(targetDir, ".claude", "settings.local.json");
+    const existing = readJsonConfig(filePath);
     mkdirSync(dirname(filePath), { recursive: true });
-    let existing: Record<string, unknown> = {};
-    if (existsSync(filePath)) {
-      try {
-        existing = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, unknown>;
-      } catch {
-        throw new Error(`${filePath} is not valid JSON, so it was left unchanged. Fix the file and run the install again.`);
-      }
-    }
     const generated = renderClaudeCodeHooksConfig({ mcpUrl: params.mcpUrl, token: params.token });
     const merged: Record<string, unknown> = {
       ...existing,
@@ -135,6 +177,30 @@ export function installIdeHooks(params: {
     const content = renderCursorRuleMdc();
     writeFileSync(filePath, content, "utf8");
     return { filePath, content };
+  }
+
+  if (params.tool === "copilot") {
+    const mcpConfigPath = join(targetDir, ".vscode", "mcp.json");
+    const existingMcp = readJsonConfig(mcpConfigPath);
+    mkdirSync(dirname(mcpConfigPath), { recursive: true });
+    const generatedMcp = renderCopilotMcpConfig({ mcpUrl: params.mcpUrl, token: params.token });
+    const mergedMcp: Record<string, unknown> = {
+      ...existingMcp,
+      servers: {
+        ...((existingMcp.servers as Record<string, unknown> | undefined) ?? {}),
+        ...(generatedMcp.servers as Record<string, unknown>),
+      },
+    };
+    writeFileSync(mcpConfigPath, `${JSON.stringify(mergedMcp, null, 2)}\n`, "utf8");
+
+    const filePath = join(targetDir, ".github", "copilot-instructions.md");
+    mkdirSync(dirname(filePath), { recursive: true });
+    const content = upsertKnotBlock(
+      existsSync(filePath) ? readFileSync(filePath, "utf8") : "",
+      renderCopilotInstructionsMd(),
+    );
+    writeFileSync(filePath, content, "utf8");
+    return { filePath, content, mcpConfigPath };
   }
 
   const filePath = join(targetDir, ".windsurf", "rules", "knot-continuity.md");

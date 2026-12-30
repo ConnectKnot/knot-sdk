@@ -852,6 +852,227 @@ export async function runSupportBundleCliCommand(options: {
   };
 }
 
+function formatRoomListTable(
+  rooms: Array<{
+    id?: string;
+    code?: string;
+    title?: string;
+    status?: string;
+    accessRole?: string;
+    sharedKnotId?: string | null;
+    lastSeq?: number;
+  }>,
+): string {
+  if (rooms.length === 0) {
+    return "No rooms found.";
+  }
+  const header = `${"CODE".padEnd(10)} ${"STATUS".padEnd(14)} ${"SCOPE".padEnd(10)} ${"SEQ".padEnd(5)} TITLE`;
+  const lines = [header, "-".repeat(header.length + 12)];
+  for (const room of rooms) {
+    const code = String(room.code ?? room.id ?? "-").slice(0, 10).padEnd(10);
+    const status = String(room.status ?? "-").slice(0, 14).padEnd(14);
+    const scope = (room.accessRole === "guest" ? "guest" : room.sharedKnotId ? "shared" : "personal").padEnd(10);
+    const seq = String(room.lastSeq ?? 0).padEnd(5);
+    const title = stripEmDashes(String(room.title ?? ""));
+    lines.push(`${code} ${status} ${scope} ${seq} ${title}`);
+  }
+  return lines.join("\n");
+}
+
+function matchesCliRoomStatus(status: string, filter?: string): boolean {
+  if (!filter || filter === "all") return true;
+  if (filter === "archived") return status === "archived";
+  if (filter === "completed") return status === "completed";
+  return status === "running" || status.startsWith("paused_");
+}
+
+function matchesCliRoomScope(
+  room: { sharedKnotId?: string | null; accessRole?: string },
+  filter?: string,
+): boolean {
+  if (!filter || filter === "all") return true;
+  if (filter === "guest") return room.accessRole === "guest";
+  if (filter === "shared") return Boolean(room.sharedKnotId);
+  return !room.sharedKnotId && room.accessRole !== "guest";
+}
+
+export async function runRoomCliCommand(options: {
+  action: "list" | "read" | "post" | "create";
+  positional?: string[];
+  flags: Record<string, string>;
+  env?: NodeJS.ProcessEnv;
+  fetchImpl?: typeof fetch;
+  stdout?: (msg: string) => void;
+  stderr?: (msg: string) => void;
+}): Promise<number> {
+  const env = options.env ?? process.env;
+  const fetcher = options.fetchImpl ?? fetch;
+  const out = options.stdout ?? ((msg: string) => console.log(msg));
+  const errOut = options.stderr ?? ((msg: string) => console.error(msg));
+  const flags = options.flags;
+  const positional = options.positional ?? [];
+  const rawEndpoint = flags.endpoint ?? flags.url ?? env.KNOT_ENDPOINT ?? env.KNOT_API_URL ?? "https://api.connectknot.com";
+  const apiOrigin = normalizeCheckPrApiOrigin(rawEndpoint);
+  const token = flags.token ?? env.KNOT_TOKEN ?? env.KNOT_BEARER_TOKEN ?? env.KNOT_API_TOKEN ?? "";
+  const asJson = flags.json === "true";
+
+  if (!token) {
+    errOut("Missing auth token. Pass --token <token> or set KNOT_TOKEN.");
+    return 1;
+  }
+
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    Authorization: `Bearer ${token}`,
+  };
+
+  try {
+    if (options.action === "list") {
+      const statusFilter = flags.status ?? "all";
+      const scopeFilter = flags.scope ?? "all";
+      if (!["all", "active", "completed", "archived"].includes(statusFilter)) {
+        errOut("Invalid --status. Use all, active, completed, or archived.");
+        return 1;
+      }
+      if (!["all", "personal", "shared", "guest"].includes(scopeFilter)) {
+        errOut("Invalid --scope. Use all, personal, shared, or guest.");
+        return 1;
+      }
+      const qs = new URLSearchParams();
+      const sharedKnotId = flags["shared-knot"] ?? flags.sharedKnotId;
+      if (sharedKnotId) qs.set("sharedKnotId", sharedKnotId);
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      const resp = await fetcher(`${apiOrigin}/api/rooms${suffix}`, { method: "GET", headers });
+      const payload = (await resp.json().catch(() => ({}))) as {
+        rooms?: Array<{
+          id?: string;
+          code?: string;
+          title?: string;
+          status?: string;
+          accessRole?: string;
+          sharedKnotId?: string | null;
+          lastSeq?: number;
+        }>;
+        starterRoomEligible?: boolean;
+      };
+      if (!resp.ok) {
+        errOut(stripEmDashes(JSON.stringify(payload, null, 2)));
+        return 1;
+      }
+      const filtered = (Array.isArray(payload.rooms) ? payload.rooms : [])
+        .filter((room) => matchesCliRoomStatus(String(room.status ?? ""), statusFilter))
+        .filter((room) => matchesCliRoomScope(room, scopeFilter));
+      if (asJson) {
+        out(
+          stripEmDashes(
+            JSON.stringify(
+              {
+                rooms: filtered,
+                total: filtered.length,
+                ...(payload.starterRoomEligible !== undefined
+                  ? { starterRoomEligible: payload.starterRoomEligible }
+                  : {}),
+              },
+              null,
+              2,
+            ),
+          ),
+        );
+      } else {
+        out(formatRoomListTable(filtered));
+      }
+      return 0;
+    }
+
+    if (options.action === "read") {
+      const roomId = positional[0] ?? flags.room ?? "";
+      if (!roomId) {
+        errOut("Usage: knot-ai room read <roomId> [--endpoint <apiOrigin>] [--token <token>] [--mode <delta_from_checkpoint|full_audit>] [--since-seq <n>] [--invite <kri_...>] [--json]");
+        return 1;
+      }
+      const qs = new URLSearchParams();
+      if (flags.mode) qs.set("mode", flags.mode);
+      const sinceSeq = flags["since-seq"] ?? flags.sinceSeq;
+      if (sinceSeq !== undefined) qs.set("since_seq", sinceSeq);
+      const invite = flags.invite ?? env.KNOT_ROOM_INVITE;
+      if (invite) qs.set("invite", invite);
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      const resp = await fetcher(`${apiOrigin}/api/rooms/${encodeURIComponent(roomId)}${suffix}`, {
+        method: "GET",
+        headers,
+      });
+      const payload = (await resp.json().catch(() => ({}))) as unknown;
+      if (!resp.ok) {
+        errOut(stripEmDashes(JSON.stringify(payload, null, 2)));
+        return 1;
+      }
+      out(stripEmDashes(JSON.stringify(payload, null, 2)));
+      return 0;
+    }
+
+    if (options.action === "create") {
+      const title = flags.title?.trim() ?? "";
+      const goal = flags.goal?.trim() ?? "";
+      if (!goal) {
+        errOut("Usage: knot-ai room create --goal <goal> [--title <title>] [--type <engineering|spec>] [--shared-knot <uuid>] [--endpoint <apiOrigin>] [--token <token>] [--json]");
+        return 1;
+      }
+      const roomType = flags.type === "spec" ? "spec" : "engineering";
+      const sharedKnotId = flags["shared-knot"] ?? flags.sharedKnotId;
+      const resp = await fetcher(`${apiOrigin}/api/rooms`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...(title ? { title } : {}),
+          goal,
+          roomType,
+          ...(sharedKnotId ? { sharedKnotId } : {}),
+        }),
+      });
+      const payload = (await resp.json().catch(() => ({}))) as unknown;
+      if (!resp.ok) {
+        errOut(stripEmDashes(JSON.stringify(payload, null, 2)));
+        return 1;
+      }
+      out(stripEmDashes(JSON.stringify(payload, null, 2)));
+      return 0;
+    }
+
+    const roomId = positional[0] ?? flags.room ?? "";
+    const intent = flags.intent?.trim() ?? "";
+    const summary = flags.summary?.trim() ?? "";
+    if (!roomId || !intent || !summary) {
+      errOut("Usage: knot-ai room post <roomId> --intent <intent> --summary <text> [--wake <targets>] [--invite <kri_...>] [--endpoint <apiOrigin>] [--token <token>] [--json]");
+      return 1;
+    }
+    const wakeTargets = flags.wake
+      ? flags.wake.split(",").map((item) => item.trim()).filter(Boolean)
+      : undefined;
+    const invite = flags.invite ?? env.KNOT_ROOM_INVITE;
+    const resp = await fetcher(`${apiOrigin}/api/rooms/${encodeURIComponent(roomId)}/events`, {
+      method: "POST",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        intent,
+        summary,
+        ...(wakeTargets?.length ? { wakeTargets } : {}),
+        ...(invite ? { inviteToken: invite } : {}),
+      }),
+    });
+    const payload = (await resp.json().catch(() => ({}))) as unknown;
+    if (!resp.ok) {
+      errOut(stripEmDashes(JSON.stringify(payload, null, 2)));
+      return 1;
+    }
+    out(stripEmDashes(JSON.stringify(payload, null, 2)));
+    return 0;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    errOut(`Room request failed: ${stripEmDashes(msg)}`);
+    return 1;
+  }
+}
+
 async function runCli(): Promise<void> {
   const { positional, flags } = parseFlags(process.argv.slice(2));
   const command = positional[0];
@@ -985,6 +1206,21 @@ async function runCli(): Promise<void> {
     process.exit(result.ok ? 0 : 1);
   }
 
+  if (
+    command === "room" &&
+    (positional[1] === "list" ||
+      positional[1] === "read" ||
+      positional[1] === "post" ||
+      positional[1] === "create")
+  ) {
+    const code = await runRoomCliCommand({
+      action: positional[1],
+      positional: positional.slice(2),
+      flags,
+    });
+    process.exit(code);
+  }
+
   if (command === "room" && positional[1] === "wait") {
     const roomId = positional[2] ?? flags.room ?? "";
     const endpoint = (flags.endpoint ?? flags.url ?? "https://api.connectknot.com").replace(/\/+$/, "");
@@ -1027,6 +1263,17 @@ async function runCli(): Promise<void> {
       process.exit(1);
     }
     console.log(JSON.stringify(payload, null, 2));
+    return;
+  }
+
+  if (command === "room" && ["attach", "upload", "files", "delete-file", "download"].includes(positional[1] ?? "")) {
+    // Loaded only here, because it needs Node 20 and the other commands do not.
+    const { runRoomFileCommand } = await import("./cli-room-files.js");
+    process.exitCode = await runRoomFileCommand(
+      positional[1] as "attach" | "upload" | "files" | "delete-file" | "download",
+      positional.slice(2),
+      flags,
+    );
     return;
   }
 
@@ -1077,7 +1324,15 @@ Commands:
   check-pr [--endpoint <url>] [--token <token>] [--oidc] [--entity-id <uuid>] [--title <str>] [--base <git-ref>] [--fail-on-conflict] [--json]
   doctor [--endpoint <url>] [--token <token>] [--json]
   support-bundle [--endpoint <url>] [--token <token>] [--out <file>]
+  room list [--shared-knot <uuid>] [--status <all|active|completed|archived>] [--scope <all|personal|shared|guest>] [--endpoint <apiOrigin>] [--token <token>] [--json]
+  room read <roomId> [--mode <delta_from_checkpoint|full_audit>] [--since-seq <n>] [--invite <kri_...>] [--endpoint <apiOrigin>] [--token <token>] [--json]
+  room post <roomId> --intent <intent> --summary <text> [--wake <targets>] [--invite <kri_...>] [--endpoint <apiOrigin>] [--token <token>] [--json]
+  room create --goal <goal> [--title <title>] [--type <engineering|spec>] [--shared-knot <uuid>] [--endpoint <apiOrigin>] [--token <token>] [--json]
   room wait <roomId> [--endpoint <apiOrigin>] [--token <token>] [--invite <kri_...>] [--since-seq <n>] [--subagent <slug>] [--label "<name>"]
+  room attach|upload <roomId> <path...> [--endpoint <apiOrigin>] [--token <token>] [--invite <kri_...>]
+  room files <roomId> [--endpoint <apiOrigin>] [--token <token>] [--invite <kri_...>]
+  room delete-file <fileId> [--endpoint <apiOrigin>] [--token <token>] [--invite <kri_...>]
+  room download <fileId> [--out <path>] [--jpeg] [--force] [--endpoint <apiOrigin>] [--token <token>] [--invite <kri_...>]
   hooks print|install --tool <claude|cursor|windsurf|copilot> [--dir .] [--url <mcpUrl>] [--token <token>]
   backfill --dir . --url <origin> --token <token> [--org <orgId> | --subject <subjectId>] [--days 90]
   room-watch --ws-url <doorbell.wsUrl> [--fallback-ws-url <url>] [--since-seq <n>] [--member-key <key>] [--client <slug>] [--subagent <slug>] [--label "<name>"] [--role <role>] [--timeout-sec <sec>] [--heartbeat-sec 25]`);

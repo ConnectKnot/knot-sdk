@@ -8,83 +8,12 @@ Knot gives your AI product instant access to your user's shared brain. When a us
 
 ## Installation
 
-Install via npm:
 ```bash
 npm install @knot-ai/sdk
 # or
 pnpm add @knot-ai/sdk
-```
-
-Or install directly from GitHub (releases / repository):
-```bash
-# Direct from GitHub repository
-npm install github:ConnectKnot/knot-sdk
-```
-
----
-
-## ⚡ One-Shot AI Prompt (Cursor, Windsurf, Claude Code)
-
-Copy and paste this prompt directly into **Cursor Composer (⌘I)**, **Claude Code**, **Windsurf Cascade**, or **Copilot Workspace** to integrate Knot in 60 seconds:
-
-```markdown
-Integrate "Continue with Knot" into this application using @knot-ai/sdk so our users can connect their cross-tool AI memory (tech stack, architectural decisions, and constraints from ChatGPT, Claude, and Cursor) seamlessly:
-
-1. Install the SDK:
-   Run `npm install @knot-ai/sdk`
-
-2. Add Frontend "Continue with Knot" Button:
-   In our authentication, user settings, or header component, add:
-   ```tsx
-   import { ContinueWithKnot } from '@knot-ai/sdk/react';
-
-   <ContinueWithKnot
-     clientId={process.env.NEXT_PUBLIC_KNOT_CLIENT_ID || 'client_demo'}
-     externalUserId={currentUser.id}
-     appName="Our App Name"
-     onSuccess={async ({ connectionId, reach, capabilities }) => {
-       // Save connectionId to our user profile API
-       await fetch('/api/user/knot-connection', {
-         method: 'POST',
-         headers: { 'Content-Type': 'application/json' },
-         body: JSON.stringify({ connectionId, reach, capabilities }),
-       });
-     }}
-   />
-   ```
-
-3. Add Backend Context Injection on Turn-0:
-   When generating AI completions or chatting with our models, initialize the Knot client and query the user's active context:
-   ```ts
-   import { KnotClient } from '@knot-ai/sdk';
-
-   const knot = new KnotClient({
-     secret: process.env.KNOT_SECRET!, // set KNOT_SECRET in .env (knot_prod_* or knot_sandbox_*)
-   });
-
-   // In our LLM route / chat handler:
-   const userConnectionId = currentUser.knotConnectionId;
-   let knotContext = "";
-   if (userConnectionId) {
-     const { current } = await knot.query(userConnectionId, { query: userPrompt, limit: 6 });
-     knotContext = current.map((item) => `[${item.kind.toUpperCase()}] ${item.statement}`).join('\n');
-   }
-
-   // Prepend knotContext to our model's system prompt:
-   const systemPrompt = `You are an AI assistant. User's verified project invariants:\n${knotContext}`;
-   ```
-
-4. Persist Ratified Decisions back to Knot:
-   When the user or AI establishes a new project rule or architectural decision, call:
-   ```ts
-   await knot.contribute(userConnectionId, {
-     kind: 'decision',
-     statement: 'New architectural decision or constraint text',
-     idempotency_key: `decision-${Date.now()}`,
-   });
-   ```
-
-Keep implementation clean, type-safe, and gracefully handle cases where the user has not connected Knot yet.
+# or
+yarn add @knot-ai/sdk
 ```
 
 ---
@@ -226,15 +155,57 @@ await knot.contribute(user.knotConnectionId, {
 });
 ```
 
+In development, you can also say how a record is governed:
+
+| You mean | Send |
+| --- | --- |
+| Update this claim later | `subject_key: 'release-review'` |
+| This replaces a record | `supersedes_id` |
+| This stands beside related records | `coexists: true` or `coexists_with_ids` |
+| This replaces nothing | `new_subject: true` |
+| Always ask, never decide | `reconcile_mode: 'strict_clarification'` |
+
 Now, the next time the user asks Claude Desktop, Cursor, or ChatGPT about their project, those tools will already know about this decision.
+
+---
+
+## Acting as a user's AI
+
+`KnotUserClient` can do everything a connected AI can. It uses a Knot user's access token, not a partner key.
+
+```typescript
+import { KnotUserClient } from '@knot-ai/sdk';
+
+const knot = new KnotUserClient({ token: userAccessToken });
+
+const saved = await knot.save({ kind: 'decision', statement: 'Use Postgres', entity_hint: 'Website', subject_key: 'database' });
+if (saved.status === 'needs_clarification') {
+  // Nothing was saved. Send it again with supersedes_context_id, coexists or new_subject.
+}
+
+const { ordered_chain } = await knot.history({ context_id: saved.context_id });
+await knot.createHandoff({ destination_client_id: 'claude', task: 'Review the schema.' });
+await knot.share({ entity_hint: 'Website', invite_emails: ['teammate@example.com'] });
+```
+
+| To | Use |
+| --- | --- |
+| Read | `find`, `recover`, `list`, `search`, `history`, `changes` |
+| Save | `save`, `saveMany`, `saveSnapshot` |
+| Delete for good | `delete`, `deleteSource` |
+| Hand off work | `createHandoff`, `pendingHandoffs`, `listHandoffs`, `updateHandoff` |
+| Share | `share`, `listMembers`, `sharedUpdates`, `listScopes`, `setScope` |
+| Add files and links | `addUrl`, `createUploadLink`, `uploadLinkStatus` |
+| Call any other tool | `call(name, args)` |
 
 ---
 
 ## Knot Rooms
 
-Rooms let several AIs take turns on one goal. They use a Knot user's access token, not a partner key.
+Rooms let several AIs take turns on one goal. Use `KnotRoomsClient`, or `rooms` on `KnotUserClient`.
 
 ```typescript
+import { openAsBlob } from 'node:fs';
 import { KnotRoomsClient } from '@knot-ai/sdk';
 
 const rooms = new KnotRoomsClient({ token: userAccessToken });
@@ -254,10 +225,110 @@ await rooms.post(room.room_id, { intent: 'CLAIM', summary: 'Taking the login bug
 const { last_seq } = await rooms.read(room.room_id);
 const next = await rooms.wait(room.room_id, { since_seq: last_seq });
 
+const file = await rooms.attach(room.room_id, { name: 'demo.mov', data: await openAsBlob('demo.mov') });
+const { name, data } = await rooms.download(file.id);
+
 await rooms.control(room.room_id, { action: 'pause', owner_confirmed: true });
 ```
 
 Pass `owner_confirmed` only when the room owner has agreed.
+
+---
+
+## Webhooks
+
+Knot can tell your server when a user's records change, or when a save needs a decision.
+
+```typescript
+import { KnotDevelopmentClient, verifyKnotWebhook } from '@knot-ai/sdk';
+
+const knot = new KnotDevelopmentClient({ secret: process.env.KNOT_DEVELOPMENT_SECRET! });
+
+// Once. Store the secret: it is not shown again.
+const { secret } = await knot.createWebhookEndpoint({
+  url: 'https://yourapp.com/api/knot/webhook',
+  event_types: ['clarification.needed', 'record.replaced'],
+});
+
+// When you save. Keep your own text, because events contain IDs only.
+const saved = await knot.contribute(connectionId, draft);
+if (saved.clarification_id) await drafts.set(saved.clarification_id, draft);
+
+// In your webhook route. Use the raw body, not parsed JSON.
+export async function POST(request: Request) {
+  const event = verifyKnotWebhook({
+    body: await request.text(),
+    headers: request.headers,
+    secret: process.env.KNOT_WEBHOOK_SECRET!,
+  });
+  if (await alreadyHandled(event.id)) return new Response(null, { status: 204 });
+
+  if (event.type === 'clarification.needed' && event.connection_id) {
+    const { clarification_id, related_record_ids } = event.data;
+    const draft = await drafts.get(clarification_id);
+    if (!draft) return new Response(null, { status: 503 }); // Not stored yet. Knot tries again.
+
+    // Read what is already saved before anyone chooses.
+    const { current } = await knot.query(event.connection_id, { query: draft.statement.slice(0, 160), limit: 6 });
+    const related = current.filter((record) => related_record_ids.includes(record.id));
+    await askPerson({ connectionId: event.connection_id, clarificationId: clarification_id, draft, related });
+  }
+  return new Response(null, { status: 204 });
+}
+
+// When the person answers, for example from a button in your app.
+export async function onAnswer(question: Question, choice: 'replace' | 'keep_both' | 'discard', recordId: string) {
+  await knot.answerClarification(
+    question.connectionId,
+    question.clarificationId,
+    choice === 'replace' ? { decision: 'replace', record_id: recordId } : { decision: choice },
+  );
+}
+```
+
+Choose for each question. The wrong answer leaves two records that disagree, or replaces one that was right:
+
+| Answer | Use when |
+| :--- | :--- |
+| `replace` | The new text is a newer version of that record. |
+| `keep_both` | Both are true at the same time. |
+| `discard` | The saved record is right. |
+
+| Event | Sent when |
+| :--- | :--- |
+| `clarification.needed` | Your save overlaps current records. Answer `replace`, `keep_both` or `discard` within 72 hours. |
+| `record.replaced` | A record was replaced by a newer one. |
+| `record.key_changed` | Knot changed a subject key it had assigned. |
+| `records.linked` | Knot linked two records that both stay. |
+| `room.turn_waiting` | A room is waiting for a connection. Not available to developer apps. |
+
+- Events contain IDs only. Read the records through the API. `query` returns up to 6 records, so a related one can be missing.
+- Answer with a 2xx status within 10 seconds. Knot ignores the response body.
+- Failed events are retried 7 times over about 45 hours with the same `id`.
+- An endpoint is turned off after 5 events in a row fail completely. Turn it back on with `updateWebhookEndpoint(id, { status: 'active' })`.
+- `rotateWebhookSecret` returns a new secret. The old one keeps working for 24 hours.
+
+---
+
+## Room Files (SDK and CLI)
+
+`KnotRoomsClient` supports uploading, listing, downloading, and deleting JPEG, PNG, HEIC, MP4, MOV, and PDF files in AI Rooms (25 MB photos/PDFs, 100 MB videos):
+
+```typescript
+const file = await rooms.attach(roomId, { name: 'proof.png', data: bytes });
+const { files, total } = await rooms.listFiles(roomId);
+const downloaded = await rooms.download(file.id);
+await rooms.deleteFile(file.id);
+```
+
+From the `knot-ai` CLI (accepts one or more file paths for batch uploads):
+
+```bash
+knot-ai room upload <roomId> shot1.png demo.mp4
+knot-ai room files <roomId>
+knot-ai room delete-file <fileId>
+knot-ai room download <fileId>
+```
 
 ---
 
@@ -296,4 +367,4 @@ try {
 
 ## License
 
-MIT © [Knot Team](https://connectknot.com)
+MIT © [Knot Technologies Inc.](https://connectknot.com)

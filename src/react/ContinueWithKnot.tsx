@@ -710,6 +710,18 @@ export const ContinueWithKnot: React.FC<ContinueWithKnotProps> = ({
                           desc: "Direct canonical write to shared project continuity bus",
                           badge: "Write",
                         },
+                        {
+                          id: "rooms:read" as ContextCapability,
+                          label: "rooms:read",
+                          desc: "List and read your AI Rooms",
+                          badge: "Rooms",
+                        },
+                        {
+                          id: "rooms:participate" as ContextCapability,
+                          label: "rooms:participate",
+                          desc: "Create AI Rooms and post turns",
+                          badge: "Rooms",
+                        },
                       ].map((cap) => {
                         const isChecked = capabilities.has(cap.id);
                         return (

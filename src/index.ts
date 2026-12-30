@@ -10,13 +10,22 @@ import type {
   CreateIngestDropInput, IngestDropCreated, IngestDropStatus,
   IngestFileInput, IngestUrlInput, IngestUploadReceipt, IngestReceiptSummary,
   PurgeIngestReceiptResult,
+  PartnerCreateRoomInput, PartnerPostRoomEventInput, PartnerPostRoomEventResult,
+  PartnerRoomDetailResult, PartnerRoomListResult, RoomScopeFilter, RoomStatusFilter,
 } from "./types.js";
 
+import type {
+  ClarificationAnswer, ClarificationDecision, WebhookDelivery, WebhookEndpoint, WebhookEndpointInput,
+} from "./webhooks.js";
+
 export * from "./types.js";
+export * from "./webhooks.js";
 export * from "./compat.js";
 export * from "./hooks.js";
 export * from "./room-watch.js";
+export * from "./mcp.js";
 export * from "./rooms.js";
+export * from "./user.js";
 
 export class KnotError extends Error {
   constructor(
@@ -556,6 +565,53 @@ export class KnotClient extends KnotTransport {
   disconnect(id: string): Promise<Wire<SandboxStatusResult["data"]>> {
     return this.request(`/connections/${encodeURIComponent(id)}`, "DELETE", undefined, true);
   }
+
+  listRooms(
+    connectionId: string,
+    options?: { status?: RoomStatusFilter; scope?: RoomScopeFilter; sharedKnotId?: string },
+  ): Promise<PartnerRoomListResult> {
+    const qs = new URLSearchParams();
+    if (options?.status) qs.set("status", options.status);
+    if (options?.scope) qs.set("scope", options.scope);
+    if (options?.sharedKnotId) qs.set("sharedKnotId", options.sharedKnotId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return this.request(`/connections/${encodeURIComponent(connectionId)}/rooms${suffix}`, "GET", undefined, true);
+  }
+
+  getRoom(
+    connectionId: string,
+    roomId: string,
+    options?: { mode?: "delta_from_checkpoint" | "full_audit"; sinceSeq?: number; limit?: number },
+  ): Promise<PartnerRoomDetailResult> {
+    const qs = new URLSearchParams();
+    if (options?.mode) qs.set("mode", options.mode);
+    if (options?.sinceSeq !== undefined) qs.set("sinceSeq", String(options.sinceSeq));
+    if (options?.limit !== undefined) qs.set("limit", String(options.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return this.request(
+      `/connections/${encodeURIComponent(connectionId)}/rooms/${encodeURIComponent(roomId)}${suffix}`,
+      "GET",
+      undefined,
+      true,
+    );
+  }
+
+  createRoom(connectionId: string, input: PartnerCreateRoomInput): Promise<PartnerRoomDetailResult> {
+    return this.request(`/connections/${encodeURIComponent(connectionId)}/rooms`, "POST", input, false);
+  }
+
+  postRoomEvent(
+    connectionId: string,
+    roomId: string,
+    input: PartnerPostRoomEventInput,
+  ): Promise<PartnerPostRoomEventResult> {
+    return this.request(
+      `/connections/${encodeURIComponent(connectionId)}/rooms/${encodeURIComponent(roomId)}/events`,
+      "POST",
+      input,
+      false,
+    );
+  }
 }
 
 function toUploadBlob(file: Blob | Uint8Array | Buffer | string, mimeType: string): Blob {
@@ -906,8 +962,96 @@ export class KnotDevelopmentClient extends KnotTransport {
     return res.history;
   }
 
+  /**
+   * Answers a clarification.needed event. The save uses this connection's current access.
+   * Repeating the same answer returns the first result.
+   */
+  answerClarification(id: string, clarificationId: string, answer: ClarificationDecision): Promise<Wire<ClarificationAnswer>> {
+    return this.request(`/connections/${encodeURIComponent(id)}/clarifications/${encodeURIComponent(clarificationId)}/decision`, "POST", answer, true);
+  }
+
+  listWebhookEndpoints(): Promise<Wire<WebhookEndpoint[]>> {
+    return this.request("/webhook-endpoints", "GET", undefined, true);
+  }
+
+  /** The secret is returned only here and when it is rotated. Store it now. */
+  createWebhookEndpoint(input: WebhookEndpointInput): Promise<Wire<{ endpoint: WebhookEndpoint; secret: string }>> {
+    return this.request("/webhook-endpoints", "POST", input);
+  }
+
+  /** Changes an endpoint. Send status "active" to turn one back on. */
+  updateWebhookEndpoint(endpointId: string, input: Partial<WebhookEndpointInput> & { status?: "active" | "disabled" }): Promise<Wire<WebhookEndpoint>> {
+    return this.request(`/webhook-endpoints/${encodeURIComponent(endpointId)}`, "PATCH", input, true);
+  }
+
+  deleteWebhookEndpoint(endpointId: string): Promise<Wire<{ id: string; deleted: true }>> {
+    return this.request(`/webhook-endpoints/${encodeURIComponent(endpointId)}`, "DELETE");
+  }
+
+  /** Returns a new secret. The old one keeps signing for 24 hours. */
+  rotateWebhookSecret(endpointId: string): Promise<Wire<{ endpoint: WebhookEndpoint; secret: string; previous_secret_expires_at: string }>> {
+    return this.request(`/webhook-endpoints/${encodeURIComponent(endpointId)}/rotate-secret`, "POST");
+  }
+
+  /** Sends one endpoint.test event now. */
+  testWebhookEndpoint(endpointId: string): Promise<Wire<{ event_id: string; delivered: boolean; status_code: number | null; error_code: string | null }>> {
+    return this.request(`/webhook-endpoints/${encodeURIComponent(endpointId)}/test`, "POST");
+  }
+
+  /** The last 50 deliveries. Kept for 30 days. */
+  listWebhookDeliveries(endpointId: string): Promise<Wire<WebhookDelivery[]>> {
+    return this.request(`/webhook-endpoints/${encodeURIComponent(endpointId)}/deliveries`, "GET", undefined, true);
+  }
+
   disconnect(id: string): Promise<Wire<SandboxStatusResult["data"]>> {
     return this.request(`/connections/${encodeURIComponent(id)}`, "DELETE", undefined, true);
+  }
+
+  listRooms(
+    connectionId: string,
+    options?: { status?: RoomStatusFilter; scope?: RoomScopeFilter; sharedKnotId?: string },
+  ): Promise<PartnerRoomListResult> {
+    const qs = new URLSearchParams();
+    if (options?.status) qs.set("status", options.status);
+    if (options?.scope) qs.set("scope", options.scope);
+    if (options?.sharedKnotId) qs.set("sharedKnotId", options.sharedKnotId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return this.request(`/connections/${encodeURIComponent(connectionId)}/rooms${suffix}`, "GET", undefined, true);
+  }
+
+  getRoom(
+    connectionId: string,
+    roomId: string,
+    options?: { mode?: "delta_from_checkpoint" | "full_audit"; sinceSeq?: number; limit?: number },
+  ): Promise<PartnerRoomDetailResult> {
+    const qs = new URLSearchParams();
+    if (options?.mode) qs.set("mode", options.mode);
+    if (options?.sinceSeq !== undefined) qs.set("sinceSeq", String(options.sinceSeq));
+    if (options?.limit !== undefined) qs.set("limit", String(options.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return this.request(
+      `/connections/${encodeURIComponent(connectionId)}/rooms/${encodeURIComponent(roomId)}${suffix}`,
+      "GET",
+      undefined,
+      true,
+    );
+  }
+
+  createRoom(connectionId: string, input: PartnerCreateRoomInput): Promise<PartnerRoomDetailResult> {
+    return this.request(`/connections/${encodeURIComponent(connectionId)}/rooms`, "POST", input, false);
+  }
+
+  postRoomEvent(
+    connectionId: string,
+    roomId: string,
+    input: PartnerPostRoomEventInput,
+  ): Promise<PartnerPostRoomEventResult> {
+    return this.request(
+      `/connections/${encodeURIComponent(connectionId)}/rooms/${encodeURIComponent(roomId)}/events`,
+      "POST",
+      input,
+      false,
+    );
   }
 }
 

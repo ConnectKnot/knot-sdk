@@ -363,6 +363,58 @@ test("multimodal ingestion SDK methods support drops, file uploads, URL ingest, 
   assert.equal(dropUrlRes.receiptId, "rcp-1");
 });
 
+test("KnotClient and KnotDevelopmentClient partner room methods target environment-scoped paths without retrying writes", async () => {
+  const calls: Array<{ url: string; method: string; body?: string }> = [];
+  const fetcher: typeof fetch = async (url, init) => {
+    calls.push({ url: String(url), method: init?.method ?? "GET", body: init?.body ? String(init.body) : undefined });
+    const u = String(url);
+    if (u.endsWith("/events")) {
+      return new Response(JSON.stringify({ request_id: "r1", data: { event: { id: "e1" }, room_status: "running", seq: 2, environment: u.includes("/development/") ? "development" : "sandbox" } }));
+    }
+    if (u.includes("/rooms/") && init?.method === "GET") {
+      return new Response(JSON.stringify({ request_id: "r2", data: { room: { id: "rm-1", events: [], members: [], activeLocks: [] }, environment: u.includes("/development/") ? "development" : "sandbox" } }));
+    }
+    if (u.endsWith("/rooms") && init?.method === "POST") {
+      return new Response(JSON.stringify({ request_id: "r3", data: { room: { id: "rm-1", events: [], members: [], activeLocks: [] }, environment: u.includes("/development/") ? "development" : "sandbox" } }));
+    }
+    return new Response(JSON.stringify({ request_id: "r4", data: { rooms: [], environment: u.includes("/development/") ? "development" : "sandbox" } }));
+  };
+
+  const sbx = new KnotClient({ secret, baseUrl: "https://example.com/api", fetch: fetcher });
+  await sbx.listRooms("c1", { status: "active", scope: "personal" });
+  await sbx.getRoom("c1", "rm-1", { mode: "delta_from_checkpoint", sinceSeq: 1, limit: 10 });
+  await sbx.createRoom("c1", { title: "Sbx", goal: "Goal" });
+  await sbx.postRoomEvent("c1", "rm-1", { intent: "ACK", summary: "ok" });
+
+  const dev = new KnotDevelopmentClient({ secret: `knot_development_${"y".repeat(43)}`, baseUrl: "https://example.com/api", fetch: fetcher });
+  await dev.listRooms("c2", { sharedKnotId: "sk-1" });
+  await dev.getRoom("c2", "rm-2");
+  await dev.createRoom("c2", { title: "Dev", goal: "Goal", roomType: "spec" });
+  await dev.postRoomEvent("c2", "rm-2", { intent: "CLAIM", summary: "working" });
+
+  assert.deepEqual(
+    calls.map((c) => `${c.method} ${c.url}`),
+    [
+      "GET https://example.com/api/partner/v1/connections/c1/rooms?status=active&scope=personal",
+      "GET https://example.com/api/partner/v1/connections/c1/rooms/rm-1?mode=delta_from_checkpoint&sinceSeq=1&limit=10",
+      "POST https://example.com/api/partner/v1/connections/c1/rooms",
+      "POST https://example.com/api/partner/v1/connections/c1/rooms/rm-1/events",
+      "GET https://example.com/api/partner/v1/development/connections/c2/rooms?sharedKnotId=sk-1",
+      "GET https://example.com/api/partner/v1/development/connections/c2/rooms/rm-2",
+      "POST https://example.com/api/partner/v1/development/connections/c2/rooms",
+      "POST https://example.com/api/partner/v1/development/connections/c2/rooms/rm-2/events",
+    ],
+  );
+  let writeAttempts = 0;
+  const failing = new KnotDevelopmentClient({
+    secret: `knot_development_${"y".repeat(43)}`,
+    baseUrl: "https://example.com/api",
+    fetch: async () => { writeAttempts++; throw new Error("down"); },
+  });
+  await assert.rejects(() => failing.postRoomEvent("c2", "rm-2", { intent: "ACK", summary: "x" }), { code: "transport_error" });
+  assert.equal(writeAttempts, 1);
+});
+
 
 
 

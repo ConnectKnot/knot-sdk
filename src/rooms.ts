@@ -1,6 +1,22 @@
-import { KnotError } from "./index.js";
+import { KnotMcpTransport, type KnotMcpOptions } from "./mcp.js";
+import type { ListRoomsInput, RoomListItem, RoomListResult, RoomScopeFilter, RoomStatusFilter } from "./types.js";
+import {
+  attachRoomFile,
+  deleteRoomFile,
+  downloadRoomFile,
+  type DownloadedRoomFile,
+  type RoomFile,
+  type RoomFileDeleteResult,
+  type RoomFileInput,
+  type RoomFileOptions,
+  type RoomFileTransport,
+} from "./room-files.js";
+
+export type { DownloadedRoomFile, RoomFile, RoomFileDeleteResult, RoomFileInput, RoomFileOptions, RoomFileType } from "./room-files.js";
+export type { ListRoomsInput, RoomListItem, RoomListResult, RoomScopeFilter, RoomStatusFilter } from "./types.js";
 
 export type RoomRole = "owner" | "coordinator" | "builder" | "verifier" | "worker" | "observer";
+export type RoomHumanPermission = "view_files" | "add_notes" | "facilitator";
 export type RoomWakeMode = "cli_wait" | "mcp_wait" | "webhook" | "checkpoint_digest";
 export type RoomIntent =
   | "PROPOSE_HANDOFF"
@@ -21,6 +37,8 @@ export type RoomControlAction =
   | "toggle_replay"
   | "invite"
   | "revoke_invite"
+  | "update_guest_permission"
+  | "update_shared_permission"
   | "compile_conclusion"
   | "mint_subagent_token"
   | "revoke_subagent_token";
@@ -33,7 +51,7 @@ export interface RoomParticipantInput {
 }
 
 export interface CreateRoomInput {
-  title: string;
+  title?: string;
   goal: string;
   /** Engineering rooms need passing evidence on COMPLETE. Defaults to engineering. */
   room_type?: "engineering" | "spec";
@@ -115,11 +133,13 @@ export interface ControlRoomInput {
   owner_confirmed?: boolean;
   reason?: string;
   add_turns?: number;
+  add_minutes?: number;
   resource_key?: string;
   summary?: string;
   replay_enabled?: boolean;
   invite_emails?: string[];
   default_role?: RoomRole;
+  human_permission?: RoomHumanPermission;
   guest_id?: string;
   label?: string;
   mint_link?: boolean;
@@ -131,7 +151,7 @@ export interface ControlRoomInput {
   subagent_token_id?: string;
 }
 
-export type InviteToRoomInput = Pick<ControlRoomInput, "invite_emails" | "default_role" | "label" | "mint_link" | "owner_confirmed">;
+export type InviteToRoomInput = Pick<ControlRoomInput, "invite_emails" | "default_role" | "human_permission" | "label" | "mint_link" | "owner_confirmed">;
 
 export interface RoomDoorbell {
   wsUrl?: string;
@@ -152,6 +172,16 @@ export interface RoomCreated {
   [key: string]: unknown;
 }
 
+/** A file in a room read. `details` holds its name and a short summary, marked as untrusted text. */
+export interface RoomFileListing {
+  id: string;
+  type: string;
+  size_bytes: number;
+  added_by: string;
+  added_at: string;
+  details: string;
+}
+
 export interface RoomView {
   room_id: string;
   room_code: string;
@@ -160,6 +190,9 @@ export interface RoomView {
   status: string;
   last_seq: number;
   events: Array<Record<string, unknown>>;
+  /** The newest 20 files. Left out when the room has none. */
+  files?: RoomFileListing[];
+  files_total?: number;
   /** Pass wsUrl to watchRoomDoorbell to wait over a WebSocket. */
   doorbell?: RoomDoorbell | null;
   [key: string]: unknown;
@@ -193,39 +226,38 @@ export interface RoomControlled {
   [key: string]: unknown;
 }
 
-export interface KnotRoomsClientOptions {
-  /** A Knot user access token, or a function that returns one. Partner keys (knot_prod_*) cannot use rooms. */
-  token: string | (() => string | Promise<string>);
-  /** Defaults to https://api.connectknot.com/mcp. */
-  endpoint?: string;
-  timeoutMs?: number;
-  fetch?: typeof fetch;
+export type KnotRoomsClientOptions = KnotMcpOptions;
+
+function matchesStatusFilter(status: string, filter?: RoomStatusFilter): boolean {
+  if (!filter || filter === "all") return true;
+  if (filter === "archived") return status === "archived";
+  if (filter === "completed") return status === "completed";
+  return status === "running" || status.startsWith("paused_");
 }
 
-function resolveMcpEndpoint(raw = "https://api.connectknot.com/mcp"): string {
-  const url = new URL(raw);
-  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-  if (url.username || url.password || url.search || url.hash || (url.protocol !== "https:" && !(loopback && url.protocol === "http:"))) {
-    throw new Error("Use an HTTPS endpoint, or a loopback HTTP development URL.");
-  }
-  const clean = url.toString().replace(/\/+$/, "");
-  return clean.endsWith("/mcp") ? clean : `${clean}/mcp`;
+function matchesScopeFilter(room: RoomListItem, filter?: RoomScopeFilter): boolean {
+  if (!filter || filter === "all") return true;
+  if (filter === "guest") return room.accessRole === "guest";
+  if (filter === "shared") return Boolean(room.sharedKnotId);
+  return !room.sharedKnotId && room.accessRole !== "guest";
 }
 
-/** Create, read, post to, wait on and control Knot Rooms. Calls are never retried automatically. */
-export class KnotRoomsClient {
-  private readonly endpoint: string;
-  private readonly token: KnotRoomsClientOptions["token"];
-  private readonly timeoutMs: number;
-  private readonly fetcher: typeof fetch;
-
-  constructor(options: KnotRoomsClientOptions) {
-    if (!options.token) throw new Error("Pass a Knot user access token.");
-    this.token = options.token;
-    this.endpoint = resolveMcpEndpoint(options.endpoint);
-    this.timeoutMs = options.timeoutMs ?? 20_000;
-    if (!Number.isFinite(this.timeoutMs) || this.timeoutMs <= 0) throw new Error("timeoutMs must be positive.");
-    this.fetcher = options.fetch ?? fetch;
+/** Create, list, read, post to, wait on and control Knot Rooms. Calls are never retried automatically. */
+export class KnotRoomsClient extends KnotMcpTransport {
+  /** Lists rooms accessible to the token. Filters status and scope client-side. */
+  async list(input: ListRoomsInput = {}): Promise<RoomListResult> {
+    const qs = new URLSearchParams();
+    if (input.sharedKnotId) qs.set("sharedKnotId", input.sharedKnotId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const raw = await this.apiGet<RoomListResult>(`/api/rooms${suffix}`);
+    const rooms = (Array.isArray(raw.rooms) ? raw.rooms : [])
+      .filter((room) => matchesStatusFilter(room.status, input.status))
+      .filter((room) => matchesScopeFilter(room, input.scope));
+    return {
+      rooms,
+      total: rooms.length,
+      ...(raw.starterRoomEligible !== undefined ? { starterRoomEligible: raw.starterRoomEligible } : {}),
+    };
   }
 
   create(input: CreateRoomInput): Promise<RoomCreated> {
@@ -255,51 +287,61 @@ export class KnotRoomsClient {
     return this.control(roomId, { ...input, action: "invite" });
   }
 
-  private async call<T>(name: string, args: object, timeoutMs = this.timeoutMs): Promise<T> {
-    const token = typeof this.token === "function" ? await this.token() : this.token;
-    let response: Response;
-    let body: {
-      result?: { isError?: boolean; structuredContent?: Record<string, unknown>; content?: Array<{ text?: string }> };
-      error?: { code?: number | string; message?: string } | string;
-      error_description?: string;
-    };
-    try {
-      response = await this.fetcher(this.endpoint, {
-        method: "POST",
-        redirect: "error",
-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-    } catch {
-      throw new KnotError(0, "transport_error", "Knot could not be reached. The request may or may not have been applied.");
-    }
-    try {
-      body = (await response.json()) as typeof body;
-    } catch {
-      throw new KnotError(response.status, "invalid_response", "Knot returned an invalid response.");
-    }
-    const retry = response.headers.get("Retry-After");
-    const retryAfter = retry && /^\d+$/.test(retry) ? Number(retry) : undefined;
-    if (!response.ok || body?.error) {
-      const error = body?.error;
-      const code = typeof error === "string" ? error : String(error?.code ?? "request_failed");
-      const message = (typeof error === "object" ? error?.message : body?.error_description) ?? "Knot request failed.";
-      throw new KnotError(response.status, code, message, undefined, retryAfter);
-    }
-    const data = body?.result?.structuredContent;
-    if (body?.result?.isError) {
-      throw new KnotError(
-        response.status,
-        typeof data?.reason === "string" ? data.reason : "request_refused",
-        body.result.content?.[0]?.text ?? "Knot refused the request.",
-        undefined,
-        retryAfter,
-        undefined,
-        typeof data?.next_step === "string" ? data.next_step : undefined,
-      );
-    }
-    if (!data) throw new KnotError(response.status, "invalid_response", "Knot returned an invalid response.");
-    return data as T;
+  /** Updates a guest's human permission tier. Owner only. */
+  updateGuestPermission(
+    roomId: string,
+    guestId: string,
+    humanPermission: RoomHumanPermission,
+    options?: { owner_confirmed?: boolean },
+  ): Promise<RoomControlled> {
+    return this.control(roomId, {
+      action: "update_guest_permission",
+      guest_id: guestId,
+      human_permission: humanPermission,
+      ...(options?.owner_confirmed !== undefined ? { owner_confirmed: options.owner_confirmed } : {}),
+    });
+  }
+
+  /** Updates the default human permission tier for Shared Knot members in this room. Owner only. */
+  updateSharedPermission(
+    roomId: string,
+    humanPermission: RoomHumanPermission,
+    options?: { owner_confirmed?: boolean },
+  ): Promise<RoomControlled> {
+    return this.control(roomId, {
+      action: "update_shared_permission",
+      human_permission: humanPermission,
+      ...(options?.owner_confirmed !== undefined ? { owner_confirmed: options.owner_confirmed } : {}),
+    });
+  }
+
+  /** Adds a JPEG, PNG, HEIC, MP4, MOV or PDF. Photos and PDFs can be 25 MB, and videos 100 MB. */
+  attach(roomId: string, file: RoomFileInput, options?: RoomFileOptions): Promise<RoomFile> {
+    return attachRoomFile(this.files(), roomId, file, options);
+  }
+
+  /** Lists the newest 20 files in a room and the total file count. */
+  async listFiles(roomId: string, options: RoomFileOptions = {}): Promise<{ files: RoomFileListing[]; total: number }> {
+    const view = await this.read(roomId, {
+      mode: "delta_from_checkpoint",
+      limit: 1,
+      ...(options.invite_token ? { invite_token: options.invite_token } : {}),
+    });
+    const files = view.files ?? [];
+    return { files, total: view.files_total ?? files.length };
+  }
+
+  /** Deletes a file from a room (or cancels an unfinished upload). */
+  deleteFile(fileId: string, options?: RoomFileOptions): Promise<RoomFileDeleteResult> {
+    return deleteRoomFile(this.files(), fileId, options);
+  }
+
+  /** Downloads a file by its id from read(). Use variant "jpeg" for the JPEG copy of a photo. */
+  download(fileId: string, options?: RoomFileOptions & { variant?: "original" | "jpeg" }): Promise<DownloadedRoomFile> {
+    return downloadRoomFile(this.files(), fileId, options);
+  }
+
+  private files(): RoomFileTransport {
+    return { api: (path, body, options) => this.api(path, body, options), fetch: this.fetcher.bind(globalThis) as typeof fetch };
   }
 }

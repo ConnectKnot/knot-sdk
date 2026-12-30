@@ -8,7 +8,9 @@ export type ContextCapability =
   | "context:propose"
   | "context:contribute:project"
   | "active_state:read"
-  | "active_state:contribute";
+  | "active_state:contribute"
+  | "rooms:read"
+  | "rooms:participate";
 
 export type ContextItemKind =
   | "fact"
@@ -185,16 +187,33 @@ export interface DevelopmentContributionInput {
   kind: ContextItemKind;
   statement: string;
   idempotency_key: string;
+  /** Names the claim. Records that share a key are versions of it. */
+  subject_key?: string;
+  /** Why the record was saved or changed. */
+  rationale?: string;
+  /** The record this one replaces. It stays in the history. */
   supersedes_id?: string;
+  /** Records this one stands beside. */
   coexists_with_ids?: string[];
+  /** Keep this record beside related records. */
+  coexists?: boolean;
+  /** This record replaces nothing. */
+  new_subject?: boolean;
+  /** Strict mode. Knot asks instead of deciding, and later saves must name this record to replace it. */
+  reconcile_mode?: "strict_clarification";
 }
 
 export interface DevelopmentContributionResultData {
-  outcome: "accepted" | "needs_clarification" | "rejected";
+  outcome: "accepted" | "pending" | "needs_clarification" | "rejected";
   replayed: boolean;
   proposal_id?: string;
   context_id?: string;
+  subject_key?: string;
+  /** The record this one replaced. */
+  supersedes_id?: string;
   current_ids?: string[];
+  /** Set when your app receives clarification.needed events. Answer with answerClarification. */
+  clarification_id?: string;
   message?: string;
 }
 
@@ -558,6 +577,141 @@ export interface PurgeIngestReceiptResult {
   alreadyPurged: boolean;
   retractedItemsCount: number;
   rejectedProposalsCount: number;
+}
+
+// --- Rooms & Partner Rooms Types ---
+
+export type RoomStatusFilter = "all" | "active" | "completed" | "archived";
+export type RoomScopeFilter = "all" | "personal" | "shared" | "guest";
+
+export interface ListRoomsInput {
+  status?: RoomStatusFilter;
+  scope?: RoomScopeFilter;
+  sharedKnotId?: string;
+}
+
+export interface RoomListItem {
+  id: string;
+  code: string;
+  title: string;
+  goal: string;
+  roomType: "engineering" | "spec" | string;
+  status: string;
+  sharedKnotId: string | null;
+  entityId: string | null;
+  isOwner: boolean;
+  accessRole: "owner" | "shared_member" | "guest" | string;
+  lastSeq: number;
+  roomUrl?: string;
+  members?: Array<Record<string, unknown>>;
+  events?: Array<Record<string, unknown>>;
+  createdAt: string;
+  updatedAt: string;
+  [key: string]: unknown;
+}
+
+export interface RoomListResult {
+  rooms: RoomListItem[];
+  total: number;
+  starterRoomEligible?: boolean;
+}
+
+export interface PartnerRoomSummary {
+  id: string;
+  code: string;
+  title: string;
+  goal: string;
+  roomType: "engineering" | "spec" | string;
+  status: string;
+  sharedKnotId: string | null;
+  entityId: string | null;
+  isOwner: boolean;
+  accessRole: "owner" | "shared_member" | "guest" | string;
+  lastSeq: number;
+  memberCount: number;
+  eventCount: number;
+  roomUrl: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PartnerRoomListResult {
+  rooms: PartnerRoomSummary[];
+  environment: KnotEnvironment;
+}
+
+export interface PartnerRoomDetailResult {
+  room: {
+    id: string;
+    code: string;
+    title: string;
+    goal: string;
+    roomType: "engineering" | "spec" | string;
+    status: string;
+    sharedKnotId: string | null;
+    entityId: string | null;
+    isOwner: boolean;
+    accessRole: "owner" | "shared_member" | "guest" | string;
+    lastSeq: number;
+    roomUrl: string;
+    members: Array<Record<string, unknown>>;
+    activeLocks: Array<Record<string, unknown>>;
+    events: Array<Record<string, unknown>>;
+    createdAt: string;
+    updatedAt: string;
+    [key: string]: unknown;
+  };
+  environment: KnotEnvironment;
+}
+
+export interface PartnerCreateRoomInput {
+  title?: string;
+  goal: string;
+  roomType?: "engineering" | "spec";
+  sharedKnotId?: string | null;
+  entityHint?: string;
+}
+
+export interface PartnerPostRoomEventInput {
+  intent:
+    | "PROPOSE_HANDOFF"
+    | "CLAIM"
+    | "CRITIQUE"
+    | "BLOCKED"
+    | "COMPLETE"
+    | "COMPILE_STATE"
+    | "ACK";
+  summary: string;
+  wakeTargets?: string[];
+  locks?: string[];
+  contextRefs?: string[];
+  evidence?: {
+    command: string;
+    exit_code: number;
+    commit_sha?: string;
+    url?: string;
+    notes?: string;
+  };
+  compileAtoms?: Array<{
+    kind: ContextItemKind;
+    statement: string;
+    entity_hint?: string;
+    subject_key?: string;
+    rationale?: string;
+    updates_ref?: string;
+    supersedes_context_id?: string;
+    coexists?: boolean;
+    coexists_with_context_ids?: string[];
+    confirm_shared?: boolean;
+  }>;
+  markRoomComplete?: boolean;
+}
+
+export interface PartnerPostRoomEventResult {
+  event: Record<string, unknown>;
+  room_status: string;
+  seq: number;
+  environment: KnotEnvironment;
 }
 
 
